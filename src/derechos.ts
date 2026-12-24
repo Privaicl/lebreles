@@ -1,21 +1,26 @@
 import type { Env } from './env'
 import { eliminarEnClinica } from './partners/clinica'
 
-// Derechos ARSOP: lebreles es un agente de Privai. Privai recibe la solicitud en su centro de
-// privacidad, verifica a la persona y deja una tarea en el bloque "Agente" del workflow. Cada minuto
-// (cron, ver wrangler.jsonc) este agente consulta las tareas pendientes, toma las suyas por node_key,
-// las ejecuta aquí y entrega el resultado. Privai nunca llama a lebreles.
-//   lebreles_recopilar (acceso, action collect): entrega todas las filas de la persona
-//   lebreles_eliminar (supresión, action delete): avisa a la clínica si recibió datos y borra aquí
-// Contrato: PRIVAI_API_URL/api/dsar/agent/* con "Authorization: Bearer <PRIVAI_AGENT_KEY>".
-// Sin la clave, el agente no hace nada.
+// Derechos ARSOP: lebreles es un Worker de Privai (Derechos, derechos.privai.cl). Privai recibe la
+// solicitud en su centro de privacidad, verifica a la persona y abre una tarea en el paso de Worker del
+// workflow. Cada minuto (cron, ver wrangler.jsonc) lebreles consulta las tareas pendientes, toma las
+// suyas por la clave técnica del paso (`step`), las ejecuta aquí y entrega el resultado. Privai nunca
+// llama a lebreles.
+//   lebreles_recopilar (acceso): entrega todas las filas de la persona
+//   lebreles_eliminar (supresión): avisa a la clínica si recibió datos y borra aquí
+// Contrato: PRIVAI_API_URL/worker/* con "Authorization: Bearer <PRIVAI_AGENT_KEY>" (una clave worker_…).
+// Sin la clave, el Worker no hace nada.
 //
-// La persona se identifica por su correo. La Analítica del sitio queda fuera: las visitas solo tienen
-// el id de la cookie lb_vid y no hay cómo ligarlas a un correo.
+// La persona se identifica por su correo (`data.email`, lo que Privai manda si el paso no pide otro
+// dato). La Analítica del sitio queda fuera: las visitas solo tienen el id de la cookie lb_vid y no hay
+// cómo ligarlas a un correo.
 
 export const CRON_PRIVAI = '* * * * *'
-const CLAVES = ['lebreles_recopilar', 'lebreles_eliminar']
-// Privai permite 60 llamadas por minuto por agente; cada tarea usa 2 (pick-up y complete o fail).
+const RECOPILAR = 'lebreles_recopilar'
+const ELIMINAR = 'lebreles_eliminar'
+const CLAVES = [RECOPILAR, ELIMINAR]
+// Privai permite 60 llamadas por minuto por Worker; cada tarea usa 2 (pick-up y complete o fail),
+// más el heartbeat y la consulta.
 const MAX_TAREAS = 25
 
 type Row = Record<string, unknown>
@@ -30,10 +35,24 @@ export type Supresion = {
   terceros: { clinica: string[] }
 }
 
-export type Tarea = { id: string; action: string; node_key: string; requester_email: string }
+// Una tarea tal como la entrega Privai (GET /worker/tasks y POST /worker/tasks/:id/pick-up).
+export type Tarea = {
+  id: string
+  step: string
+  attempt: number
+  request: { id: string; type: string }
+  data: Record<string, string>
+  status: string
+}
+
+// Las únicas razones de falla que Privai acepta; nunca texto libre.
+export type Razon = 'SubjectNotFound' | 'Refused' | 'Unavailable' | 'InvalidTask' | 'WorkerError'
+
+// `result` le llega a la persona como archivo de datos. `evidence` queda como Evidencia del paso,
+// solo para el equipo, y Privai exige `permanent: true`.
 type Entrega =
-  | { ruta: 'complete'; body: { result: { records: Row[] }; evidence?: Row } }
-  | { ruta: 'fail'; body: { error: string } }
+  | { ruta: 'complete'; body: { result?: { records: Row[] }; evidence?: { permanent: true; text: string } } }
+  | { ruta: 'fail'; body: { reason: Razon } }
 
 const CORREO = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -81,29 +100,30 @@ export async function borrar(
 }
 
 export async function ejecutar(t: Tarea, env: Env, fetchImpl: typeof fetch = fetch): Promise<Entrega> {
-  const correo = normalizarCorreo(t.requester_email)
-  if (!correo) return { ruta: 'fail', body: { error: 'La solicitud no trae un correo válido.' } }
+  const correo = normalizarCorreo(t.data?.email)
+  if (!correo) return { ruta: 'fail', body: { reason: 'InvalidTask' } }
 
-  if (t.action === 'collect') {
+  if (t.step === RECOPILAR) {
     const datos = await recolectar(env.DB, correo)
-    // Privai copia los records tal cual al reporte del titular: uno por fila, con su tabla.
+    // Privai entrega el resultado tal cual a la persona: un record por fila, con su tabla.
     const records = datos.solicitudes_colonizacion.map((fila) => ({ tabla: 'solicitudes_colonizacion', ...fila }))
     return { ruta: 'complete', body: { result: { records } } }
   }
-  if (t.action === 'delete') {
+  if (t.step === ELIMINAR) {
     const res = await borrar(env.DB, env, correo, fetchImpl)
-    if (!res.ok) {
-      return { ruta: 'fail', body: { error: 'La clínica no confirmó el borrado; no se borró nada en lebreles.' } }
-    }
-    return { ruta: 'complete', body: { result: { records: [] }, evidence: { borrados: res.borrados, terceros: res.terceros } } }
+    // La clínica no confirmó: no se borró nada en lebreles y el paso falla para revisión.
+    if (!res.ok) return { ruta: 'fail', body: { reason: 'Unavailable' } }
+    // Sin `result`: la persona no recibe un archivo vacío. Lo borrado queda como Evidencia del paso.
+    const text = JSON.stringify({ borrados: res.borrados, terceros: res.terceros })
+    return { ruta: 'complete', body: { evidence: { permanent: true, text } } }
   }
-  return { ruta: 'fail', body: { error: `lebreles no ejecuta la acción "${t.action}".` } }
+  return { ruta: 'fail', body: { reason: 'InvalidTask' } }
 }
 
 export async function atenderPrivai(env: Env, fetchImpl: typeof fetch = fetch): Promise<void> {
   if (!env.PRIVAI_AGENT_KEY) return
   const api = (method: 'GET' | 'POST', ruta: string, body?: unknown) =>
-    fetchImpl(`${env.PRIVAI_API_URL}/api/dsar/agent${ruta}`, {
+    fetchImpl(`${env.PRIVAI_API_URL}/worker${ruta}`, {
       method,
       headers: { authorization: `Bearer ${env.PRIVAI_AGENT_KEY}`, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -115,20 +135,22 @@ export async function atenderPrivai(env: Env, fetchImpl: typeof fetch = fetch): 
     console.log(JSON.stringify({ evento: 'privai.tareas.error', status: res?.status ?? null }))
     return
   }
-  const { items } = (await res.json()) as { items: Tarea[] }
-  const nuestras = items.filter((t) => CLAVES.includes(t.node_key)).slice(0, MAX_TAREAS)
+  const { tasks } = (await res.json()) as { tasks: Tarea[] }
+  const nuestras = tasks.filter((t) => CLAVES.includes(t.step)).slice(0, MAX_TAREAS)
 
   for (const t of nuestras) {
-    // 409: otra ejecución del agente ya la tomó.
+    // 409: otro Worker u otra ejecución ya la tomó.
     const tomada = await api('POST', `/tasks/${t.id}/pick-up`)
     if (!tomada?.ok) continue
+    // El pick-up responde la tarea con sus datos leídos de nuevo; si no se puede leer, vale la de la consulta.
+    const tarea = ((await tomada.json().catch(() => null)) as Tarea | null) ?? t
 
-    const entrega = await ejecutar(t, env, fetchImpl).catch(
-      (err): Entrega => ({ ruta: 'fail', body: { error: String(err) } }),
+    const entrega = await ejecutar({ ...t, ...tarea }, env, fetchImpl).catch(
+      (): Entrega => ({ ruta: 'fail', body: { reason: 'WorkerError' } }),
     )
     const fin = await api('POST', `/tasks/${t.id}/${entrega.ruta}`, entrega.body)
     console.log(
-      JSON.stringify({ evento: `privai.tarea.${entrega.ruta}`, tarea: t.id, node_key: t.node_key, status: fin?.status ?? null }),
+      JSON.stringify({ evento: `privai.tarea.${entrega.ruta}`, tarea: t.id, step: t.step, status: fin?.status ?? null }),
     )
   }
 }

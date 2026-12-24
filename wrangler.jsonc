@@ -19,7 +19,7 @@
   ],
   "vars": {
     "ALLOWED_ORIGINS": "https://lebreles.cl,https://www.lebreles.cl,https://lebreles.privai-demo.workers.dev,http://localhost:8787",
-    "PRIVAI_API_URL": "https://api.privai.cl"
+    "PRIVAI_API_URL": "https://derechos.privai.cl"
   },
   "triggers": {
     // 03:40 en Chile (UTC-3): purga de datos vencidos, ver src/retention.ts.
