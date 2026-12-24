@@ -25,31 +25,37 @@ function stubFetch(status: number) {
   return { calls, impl }
 }
 
-// Simula la API de agentes de Privai: entrega `tareas` y anota cada llamada con su body.
-function stubPrivai(tareas: Partial<Tarea>[], pickUp = 200) {
+// Simula la API de Workers de Privai (Derechos): entrega `tareas` y anota cada llamada con su body.
+function stubPrivai(tareas: Tarea[], pickUp = 200) {
   const calls: { method: string; path: string; auth: string | null; body: unknown }[] = []
   const impl = (async (url: string, init: RequestInit) => {
-    const path = new URL(url).pathname.replace('/api/dsar/agent', '')
+    const path = new URL(url).pathname.replace('/worker', '')
     calls.push({
       method: String(init.method),
       path,
       auth: new Headers(init.headers).get('authorization'),
       body: init.body ? JSON.parse(String(init.body)) : undefined,
     })
-    if (path === '/tasks') return Response.json({ items: tareas })
-    if (path.endsWith('/pick-up')) return new Response(null, { status: pickUp })
+    if (path === '/tasks') return Response.json({ test: false, tasks: tareas })
+    if (path.endsWith('/pick-up')) {
+      if (pickUp !== 200) return new Response(null, { status: pickUp })
+      const id = path.split('/')[2]
+      return Response.json({ ...tareas.find((t) => t.id === id), status: 'in_progress' })
+    }
     return new Response(null, { status: 200 })
   }) as unknown as typeof fetch
   return { calls, impl }
 }
 
-const conAgente = { ...env, PRIVAI_API_URL: 'https://api.privai.test', PRIVAI_AGENT_KEY: 'agent_k' } as Env
+const conAgente = { ...env, PRIVAI_API_URL: 'https://derechos.privai.test', PRIVAI_AGENT_KEY: 'worker_k' } as Env
 const conClinica = { ...env, CLINICA_API_KEY: 'c' } as Env
 const tarea = (t: Partial<Tarea>): Tarea => ({
   id: 't1',
-  action: 'collect',
-  node_key: 'lebreles_recopilar',
-  requester_email: 'jose@correo.cl',
+  step: 'lebreles_recopilar',
+  attempt: 1,
+  request: { id: 'r1', type: 'access' },
+  data: { email: 'jose@correo.cl' },
+  status: 'pending',
   ...t,
 })
 
@@ -83,7 +89,7 @@ describe('derechos: acceso', () => {
 
   it('a collect task hands Privai one record per row, tagged with its table', async () => {
     await insertSolicitud('s1', 'jose@correo.cl')
-    const entrega = await ejecutar(tarea({ requester_email: ' JOSE@correo.cl' }), env as Env)
+    const entrega = await ejecutar(tarea({ data: { email: ' JOSE@correo.cl' } }), env as Env)
     expect(entrega.ruta).toBe('complete')
     const { records } = (entrega.body as { result: { records: Record<string, unknown>[] } }).result
     expect(records).toHaveLength(1)
@@ -102,10 +108,15 @@ describe('derechos: supresión', () => {
     await insertSolicitud('s2', 'jose@correo.cl')
     await insertSolicitud('otro', 'otra@correo.cl')
 
-    const entrega = await ejecutar(tarea({ action: 'delete', node_key: 'lebreles_eliminar' }), env as Env)
+    const entrega = await ejecutar(tarea({ step: 'lebreles_eliminar' }), env as Env)
     expect(entrega).toEqual({
       ruta: 'complete',
-      body: { result: { records: [] }, evidence: { borrados: { solicitudes_colonizacion: 2 }, terceros: { clinica: [] } } },
+      body: {
+        evidence: {
+          permanent: true,
+          text: JSON.stringify({ borrados: { solicitudes_colonizacion: 2 }, terceros: { clinica: [] } }),
+        },
+      },
     })
     expect(await count()).toBe(1)
   })
@@ -136,12 +147,8 @@ describe('derechos: supresión', () => {
 
   it('keeps everything and fails the task when the clinic fails, so it goes to review', async () => {
     await insertSolicitud('s1', 'jose@correo.cl', '2026-10-25T00:01:00.000Z')
-    const entrega = await ejecutar(
-      tarea({ action: 'delete', node_key: 'lebreles_eliminar' }),
-      conClinica,
-      stubFetch(500).impl,
-    )
-    expect(entrega.ruta).toBe('fail')
+    const entrega = await ejecutar(tarea({ step: 'lebreles_eliminar' }), conClinica, stubFetch(500).impl)
+    expect(entrega).toEqual({ ruta: 'fail', body: { reason: 'Unavailable' } })
     expect(await count()).toBe(1)
   })
 })
@@ -155,7 +162,7 @@ describe('agente de Privai', () => {
 
   it('heartbeats, polls, takes its own task and completes it', async () => {
     await insertSolicitud('s1', 'jose@correo.cl')
-    const p = stubPrivai([tarea({ id: 'mia' }), tarea({ id: 'ajena', node_key: 'crm_recopilar' })])
+    const p = stubPrivai([tarea({ id: 'mia' }), tarea({ id: 'ajena', step: 'crm_recopilar' })])
 
     await atenderPrivai(conAgente, p.impl)
     expect(p.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
@@ -164,7 +171,7 @@ describe('agente de Privai', () => {
       'POST /tasks/mia/pick-up',
       'POST /tasks/mia/complete',
     ])
-    expect(p.calls.every((c) => c.auth === 'Bearer agent_k')).toBe(true)
+    expect(p.calls.every((c) => c.auth === 'Bearer worker_k')).toBe(true)
     const complete = p.calls[3].body as { result: { records: { id: string }[] } }
     expect(complete.result.records.map((r) => r.id)).toEqual(['s1'])
   })
@@ -175,15 +182,26 @@ describe('agente de Privai', () => {
     expect(p.calls.map((c) => c.path)).toEqual(['/heartbeat', '/tasks', '/tasks/mia/pick-up'])
   })
 
-  it('fails tasks it cannot do instead of letting them expire', async () => {
-    const p = stubPrivai([
-      tarea({ id: 'rect', action: 'rectify' }),
-      tarea({ id: 'sin-correo', requester_email: 'nope' }),
-    ])
+  it('fails a task without a valid email with a reason Privai accepts, instead of letting it expire', async () => {
+    const p = stubPrivai([tarea({ id: 'sin-correo', data: { email: 'nope' } }), tarea({ id: 'sin-dato', data: {} })])
     await atenderPrivai(conAgente, p.impl)
     const fails = p.calls.filter((c) => c.path.endsWith('/fail'))
-    expect(fails.map((c) => c.path)).toEqual(['/tasks/rect/fail', '/tasks/sin-correo/fail'])
-    expect((fails[0].body as { error: string }).error).toMatch(/rectify/)
+    expect(fails.map((c) => c.path)).toEqual(['/tasks/sin-correo/fail', '/tasks/sin-dato/fail'])
+    expect(fails.map((c) => c.body)).toEqual([{ reason: 'InvalidTask' }, { reason: 'InvalidTask' }])
+  })
+
+  it('reports a deletion with its Evidencia and no result file', async () => {
+    await insertSolicitud('s1', 'jose@correo.cl')
+    const p = stubPrivai([tarea({ id: 'borrar', step: 'lebreles_eliminar', request: { id: 'r2', type: 'deletion' } })])
+    await atenderPrivai(conAgente, p.impl)
+    const complete = p.calls.find((c) => c.path === '/tasks/borrar/complete')
+    expect(complete?.body).toEqual({
+      evidence: {
+        permanent: true,
+        text: JSON.stringify({ borrados: { solicitudes_colonizacion: 1 }, terceros: { clinica: [] } }),
+      },
+    })
+    expect(await count()).toBe(0)
   })
 
   it('stops quietly when Privai is down', async () => {
